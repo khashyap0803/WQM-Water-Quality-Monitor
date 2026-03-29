@@ -304,98 +304,70 @@ private:
   void _doCapture(TFT_eSPI &tft, SDManager &sd) {
     if (!_camera || !_camera->initialized) return;
 
-    // --- Resolution Picker Popup ---
-    framesize_t selectedRes = FRAMESIZE_XGA;  // default
-    int popW = 260, popH = 360;
-    int popX = (Theme::SCREEN_W - popW) / 2;
-    int popY = (Theme::SCREEN_H - popH) / 2;
-    int rowH = 26;
-    int listY = popY + 36;
-    int maxVisible = (popH - 72) / rowH;
-    int scrollOff = 0;
-
-    auto drawPicker = [&]() {
-      tft.fillRect(popX, popY, popW, popH, Theme::BG_CARD);
-      tft.drawRect(popX, popY, popW, popH, Theme::ACCENT_GREEN);
-
-      tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(Theme::ACCENT_GREEN, Theme::BG_CARD);
-      tft.drawString("Select Resolution", popX + popW/2, popY + 16, 2);
-
-      int count = min(maxVisible, CAPTURE_RES_COUNT - scrollOff);
-      for (int i = 0; i < count; i++) {
-        int idx = scrollOff + i;
-        int ry = listY + i * rowH;
-        uint16_t bg = (i % 2 == 0) ? Theme::BG_CARD : Theme::BG_CARD_ALT;
-        tft.fillRect(popX + 4, ry, popW - 8, rowH - 2, bg);
-        tft.setTextDatum(ML_DATUM);
-        tft.setTextColor(Theme::TEXT_PRIMARY, bg);
-        tft.drawString(CAPTURE_RESOLUTIONS[idx].label, popX + 12, ry + rowH/2 - 1, 2);
-      }
-
-      // Cancel button
-      int cbY = popY + popH - 32;
-      tft.fillRoundRect(popX + popW/2 - 50, cbY, 100, 26, 4, Theme::ACCENT_RED);
-      tft.setTextDatum(MC_DATUM);
-      tft.setTextColor(Theme::TEXT_PRIMARY, Theme::ACCENT_RED);
-      tft.drawString("Cancel", popX + popW/2, cbY + 13, 2);
-    };
-
-    drawPicker();
-
-    bool picked = false;
-    unsigned long startTime = millis();
-    while (!picked && millis() - startTime < 60000) {
-      int tx, ty;
-      if (_touch && _touch->getTap(&tx, &ty, 200)) {
-        // Cancel button
-        int cbY = popY + popH - 32;
-        if (TouchDriver::inRect(tx, ty, popX + popW/2 - 50, cbY, 100, 26)) {
-          return;  // cancelled
-        }
-        // Resolution rows
-        int count = min(maxVisible, CAPTURE_RES_COUNT - scrollOff);
-        for (int i = 0; i < count; i++) {
-          int ry = listY + i * rowH;
-          if (TouchDriver::inRect(tx, ty, popX + 4, ry, popW - 8, rowH)) {
-            selectedRes = CAPTURE_RESOLUTIONS[scrollOff + i].framesize;
-            picked = true;
-            break;
-          }
-        }
-      }
-      delay(30);
-    }
-    if (!picked) return;  // timeout
-
-    // Show capturing overlay
+    // Show capturing overlay (no resolution picker — always XGA 1024×768)
     int cx = Theme::SCREEN_W / 2;
     int cy = Theme::SCREEN_H / 2;
-    tft.fillRect(cx - 80, cy - 30, 160, 60, Theme::BG_CARD);
-    tft.drawRect(cx - 80, cy - 30, 160, 60, Theme::ACCENT_BLUE);
+    tft.fillRect(cx - 110, cy - 30, 220, 60, Theme::BG_CARD);
+    tft.drawRect(cx - 110, cy - 30, 220, 60, Theme::ACCENT_BLUE);
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(Theme::TEXT_PRIMARY, Theme::BG_CARD);
-    tft.drawString("Capturing...", cx, cy, 2);
+    tft.drawString("Capturing & analyzing...", cx, cy - 6, 2);
+    tft.setTextColor(Theme::TEXT_DISABLED, Theme::BG_CARD);
+    tft.drawString("XGA 1024x768", cx, cy + 14, 1);
 
-    String savedPath;
-    bool ok = _camera->captureAndSave(savedPath, selectedRes);
+    String fullPath, stripPath;
+    StripDetector::StripBounds bounds;
+    bool ok = _camera->captureStripAndSave(fullPath, stripPath, bounds);
 
-    tft.fillRect(cx - 80, cy - 30, 160, 60, Theme::BG_CARD);
-    tft.drawRect(cx - 80, cy - 30, 160, 60,
+    // Show result overlay
+    tft.fillRect(cx - 110, cy - 46, 220, 92, Theme::BG_CARD);
+    tft.drawRect(cx - 110, cy - 46, 220, 92,
                  ok ? Theme::ACCENT_GREEN : Theme::ACCENT_RED);
+    tft.setTextDatum(MC_DATUM);
+
     if (ok) {
       tft.setTextColor(Theme::ACCENT_GREEN, Theme::BG_CARD);
-      tft.drawString("Saved!", cx, cy - 8, 2);
+      tft.drawString("Captured!", cx, cy - 30, 2);
+
       tft.setTextColor(Theme::TEXT_DISABLED, Theme::BG_CARD);
-      String name = _basename(savedPath);
-      if (name.length() > 20) name = name.substring(0, 17) + "...";
-      tft.drawString(name.c_str(), cx, cy + 12, 1);
+      String name = _basename(fullPath);
+      if (name.length() > 24) name = name.substring(0, 21) + "...";
+      tft.drawString(name.c_str(), cx, cy - 10, 1);
+
+      if (bounds.valid) {
+        char dimStr[40];
+        snprintf(dimStr, sizeof(dimStr), "Strip: %dx%d cropped",
+                 bounds.width(), bounds.height());
+        tft.setTextColor(Theme::ACCENT_TEAL, Theme::BG_CARD);
+        tft.drawString(dimStr, cx, cy + 8, 2);
+        tft.setTextColor(Theme::TEXT_DISABLED, Theme::BG_CARD);
+        tft.drawString(_basename(stripPath).c_str(), cx, cy + 28, 1);
+      } else {
+        tft.setTextColor(Theme::ACCENT_ORANGE, Theme::BG_CARD);
+        tft.drawString("No strip detected", cx, cy + 8, 2);
+        tft.setTextColor(Theme::TEXT_DISABLED, Theme::BG_CARD);
+        tft.drawString("Full image saved only", cx, cy + 28, 1);
+      }
     } else {
       tft.setTextColor(Theme::ACCENT_RED, Theme::BG_CARD);
       tft.drawString("Capture failed!", cx, cy, 2);
     }
 
-    delay(1500);
+    delay(2000);
+
+    // Auto-preview the strip image if detected
+    if (ok && bounds.valid && stripPath.length() > 0) {
+      sd.refresh();
+      _imageCount = sd.listImages(_imagePaths, MAX_IMAGES);
+      // Find the strip file in the updated list
+      for (int i = 0; i < _imageCount; i++) {
+        if (_imagePaths[i] == stripPath) {
+          _viewImage(tft, sd, i);
+          return;  // user will tap Back to return to gallery
+        }
+      }
+    }
+
     sd.refresh();
     draw(tft, sd);
   }

@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include "esp_camera.h"
 #include <SD_MMC.h>
+#include "strip_detector.h"
 
 // ============================================================
 //  CAMERA DRIVER - OV3660 on OceanLabz ESP32-S3 N16R8 CAM Board
@@ -53,22 +54,7 @@ static const CamResolution STREAM_RESOLUTIONS[] = {
 };
 static const int STREAM_RES_COUNT = sizeof(STREAM_RESOLUTIONS) / sizeof(STREAM_RESOLUTIONS[0]);
 
-// Capture resolutions (RGB565→JPEG, all sizes including high-res)
-static const CamResolution CAPTURE_RESOLUTIONS[] = {
-  { FRAMESIZE_QQVGA,  "QQVGA  160x120",   160,  120 },
-  { FRAMESIZE_QCIF,   "QCIF   176x144",   176,  144 },
-  { FRAMESIZE_HQVGA,  "HQVGA  240x176",   240,  176 },
-  { FRAMESIZE_QVGA,   "QVGA   320x240",   320,  240 },
-  { FRAMESIZE_CIF,    "CIF    400x296",    400,  296 },
-  { FRAMESIZE_HVGA,   "HVGA   480x320",    480,  320 },
-  { FRAMESIZE_VGA,    "VGA    640x480",    640,  480 },
-  { FRAMESIZE_SVGA,   "SVGA   800x600",    800,  600 },
-  { FRAMESIZE_XGA,    "XGA    1024x768",  1024,  768 },
-  { FRAMESIZE_SXGA,   "SXGA   1280x1024", 1280, 1024 },
-  { FRAMESIZE_UXGA,   "UXGA   1600x1200", 1600, 1200 },
-  { FRAMESIZE_QXGA,   "QXGA   2048x1536", 2048, 1536 },
-};
-static const int CAPTURE_RES_COUNT = sizeof(CAPTURE_RESOLUTIONS) / sizeof(CAPTURE_RESOLUTIONS[0]);
+// Note: Capture always uses XGA 1024×768 (no picker needed)
 
 class CameraDriver {
 public:
@@ -250,6 +236,129 @@ public:
     return true;
   }
 
+  // Capture at XGA, save full image + detect & crop strip
+  bool captureStripAndSave(String &fullPath, String &stripPath,
+                           StripDetector::StripBounds &stripBounds) {
+    if (!initialized) return false;
+
+    Serial.println("[CAM] Strip capture at XGA 1024x768...");
+
+    // Step 1: Switch to RGB565 XGA
+    esp_camera_deinit();
+    initialized = false;
+
+    camera_config_t config = _baseConfig();
+    config.pixel_format = PIXFORMAT_RGB565;
+    config.frame_size   = FRAMESIZE_XGA;
+    config.fb_count     = 2;
+
+    esp_err_t err = esp_camera_init(&config);
+    if (err != ESP_OK) {
+      Serial.printf("[CAM] RGB565 init failed: 0x%x\n", err);
+      begin();
+      return false;
+    }
+    initialized = true;
+
+    // Step 2: Warmup (5 frames)
+    Serial.println("[CAM] Warming up (5 frames)...");
+    for (int i = 0; i < 5; i++) {
+      camera_fb_t *fb = esp_camera_fb_get();
+      if (fb) esp_camera_fb_return(fb);
+      delay(100);
+    }
+
+    // Step 3: Capture
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) {
+      Serial.println("[CAM] Capture FAILED!");
+      esp_camera_deinit();
+      initialized = false;
+      begin();
+      return false;
+    }
+    Serial.printf("[CAM] Captured: %dx%d, %d bytes\n",
+                  fb->width, fb->height, fb->len);
+
+    // Step 4: Encode full frame to JPEG
+    uint8_t *fullJpg = NULL;
+    size_t fullJpgLen = 0;
+    bool fullOk = frame2jpg(fb, 90, &fullJpg, &fullJpgLen);
+    Serial.printf("[CAM] Full JPEG: %d bytes\n", fullOk ? (int)fullJpgLen : 0);
+
+    // Step 5: Detect strip in RGB565 buffer
+    stripBounds = StripDetector::detect(
+        (const uint16_t *)fb->buf, fb->width, fb->height);
+
+    // Step 6: Crop strip and encode to JPEG
+    uint8_t *stripJpg = NULL;
+    size_t stripJpgLen = 0;
+    bool stripOk = false;
+    if (stripBounds.valid) {
+      stripOk = StripDetector::cropToJpeg(
+          fb->buf, fb->width, stripBounds,
+          &stripJpg, &stripJpgLen, 95);
+    }
+
+    // Step 7: Return camera buffer (done with pixel data)
+    esp_camera_fb_return(fb);
+
+    // Step 8: Generate filenames
+    char fullName[48], stripName[48];
+    struct tm ti;
+    if (getLocalTime(&ti, 0)) {
+      snprintf(fullName, sizeof(fullName),
+               "/images/IMG_%04d%02d%02d_%02d%02d%02d.jpg",
+               ti.tm_year+1900, ti.tm_mon+1, ti.tm_mday,
+               ti.tm_hour, ti.tm_min, ti.tm_sec);
+      snprintf(stripName, sizeof(stripName),
+               "/images/STRIP_%04d%02d%02d_%02d%02d%02d.jpg",
+               ti.tm_year+1900, ti.tm_mon+1, ti.tm_mday,
+               ti.tm_hour, ti.tm_min, ti.tm_sec);
+    } else {
+      int num = _findNextNumber();
+      snprintf(fullName, sizeof(fullName), "/images/capture_%04d.jpg", num);
+      snprintf(stripName, sizeof(stripName), "/images/strip_%04d.jpg", num);
+    }
+
+    // Step 9: Save full JPEG
+    bool savedFull = false;
+    if (fullOk && fullJpg) {
+      File f = SD_MMC.open(fullName, FILE_WRITE);
+      if (f) {
+        savedFull = (f.write(fullJpg, fullJpgLen) == fullJpgLen);
+        f.close();
+      }
+      free(fullJpg);
+      if (savedFull) {
+        fullPath = String(fullName);
+        Serial.printf("[CAM] Full saved: %s (%d bytes)\n", fullName, (int)fullJpgLen);
+      }
+    }
+
+    // Step 10: Save strip JPEG
+    bool savedStrip = false;
+    if (stripOk && stripJpg) {
+      File f = SD_MMC.open(stripName, FILE_WRITE);
+      if (f) {
+        savedStrip = (f.write(stripJpg, stripJpgLen) == stripJpgLen);
+        f.close();
+      }
+      free(stripJpg);
+      if (savedStrip) {
+        stripPath = String(stripName);
+        Serial.printf("[CAM] Strip saved: %s (%d bytes)\n", stripName, (int)stripJpgLen);
+      }
+    }
+
+    // Step 11: Switch back to JPEG standby mode
+    esp_camera_deinit();
+    initialized = false;
+    begin();
+
+    return savedFull;
+  }
+
 private:
   bool _streaming = false;
   framesize_t _streamRes = FRAMESIZE_XGA;
@@ -305,8 +414,8 @@ private:
   }
 
   const char* _resName(framesize_t fs) {
-    for (int i = 0; i < CAPTURE_RES_COUNT; i++) {
-      if (CAPTURE_RESOLUTIONS[i].framesize == fs) return CAPTURE_RESOLUTIONS[i].label;
+    for (int i = 0; i < STREAM_RES_COUNT; i++) {
+      if (STREAM_RESOLUTIONS[i].framesize == fs) return STREAM_RESOLUTIONS[i].label;
     }
     return "Unknown";
   }
